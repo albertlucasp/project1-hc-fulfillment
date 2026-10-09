@@ -1,13 +1,12 @@
-from datetime import datetime, timezone
-from pathlib import Path
-from uuid import uuid4
 import csv
 import re
 import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
 
 from ingestion.database import connect, ensure_database_exists, initialize_database
 from ingestion.source_contracts import SOURCE_CONTRACTS, SourceContract
-
 
 SNAPSHOT_PATTERN = re.compile(r"(\d{2})([A-Za-z]{3})(\d{2})")
 MONTH_MAP = {

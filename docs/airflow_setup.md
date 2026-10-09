@@ -6,10 +6,12 @@ just the final config. Written hand-in-hand with the build itself (not
 generated after the fact), so it reflects the actual order things were
 figured out, including a few real mistakes and how they were diagnosed.
 
-**Status as of this writing**: custom Docker image built and verified.
-Compose merge (bringing `sqlserver` into the same file as the Airflow
-services) and the actual DAG are not done yet - this doc will be extended
-as those land.
+**Status**: complete. The compose merge, the bind mount + `uv` venv
+redirect, and the DAG all landed after Steps 1-8 below were written, and the
+full pipeline (`generate -> ingest -> dbt deps -> dbt build`) ran green end to
+end on 2026-10-09. Steps 1-8 are the original build log, written as each
+decision was made; the "After Step 8" section at the bottom records what
+followed.
 
 ## Why Airflow, and why hand-built
 
@@ -332,12 +334,52 @@ sqlserver" - confirming Docker's service-name DNS resolution and the
 shared network both work exactly as intended, from inside a real
 container, not just in theory.
 
-## Not done yet
+## After Step 8
 
-- Bind-mount the project into the Airflow containers and redirect `uv`'s
-  venv location to a container-local path, not the bind-mounted directory
-  itself (a container-built venv at the same path as the host's own
-  `.venv` risks a platform/libc mismatch).
-- Write the actual DAG (`generate -> ingest -> dbt deps -> dbt build`).
+Both items that were open at the end of Step 8 are done. Recorded here as
+facts; the reasoning behind each is worth writing up properly in the same
+style as the steps above.
 
-This section will be replaced with real steps as each of these is built.
+- **Bind mount + `uv` venv redirect** (in `docker-compose.yaml`). The whole
+  project is mounted at `/opt/hc_fulfillment`, and `UV_PROJECT_ENVIRONMENT:
+  /opt/uv-venv` sends uv's venv to a container-only path backed by the
+  `hc_fulfillment_uv_venv` named volume. Two separate decisions bundled into
+  one place: the env var is the *correctness* fix (without it, `uv run` inside
+  the container writes into the bind-mounted host `.venv` and overwrites it),
+  the named volume is the *performance* fix (the dependency set persists
+  across restarts instead of being re-downloaded).
+- **The DAG** (`dags/hc_fulfillment_pipeline.py`, 2026-09-14). Four
+  `@task.bash` tasks chained linearly, `@monthly`, `catchup=False`, one retry.
+  Each task shells out via `uv run` with `cwd=/opt/hc_fulfillment`, so the
+  orchestrated commands are byte-identical to the ones run by hand.
+
+### Real bug hit on the first end-to-end run (2026-10-09)
+
+The `generate` task failed immediately:
+
+```
+Creating virtual environment at: /opt/uv-venv
+error: failed to open file `/opt/uv-venv/CACHEDIR.TAG`: Permission denied (os error 13)
+```
+
+`/opt/uv-venv` did not exist in the image, so when Docker initialised the
+brand-new empty named volume it created the directory itself - as `root:root
+0755`. Containers run as `${AIRFLOW_UID}:0`, which has no write bit there.
+
+Fix: create the directory *in the Dockerfile*, owned by group `0` and
+group-writable, while still `USER root`. Docker copies ownership and
+permissions into a named volume only when that volume is brand new and empty,
+so the existing volume had to be removed first - by name
+(`docker volume rm project1-hc-fulfillment_hc_fulfillment_uv_venv`), never
+with `docker compose down -v`, which would also have destroyed the SQL Server
+data and the Airflow metadata DB.
+
+Group `0` rather than a fixed UID because `AIRFLOW_UID` differs per machine
+while the group does not - the same pattern the official Airflow image uses
+for its own writable paths.
+
+### Still open
+
+- `sqlserver` has no `restart:` policy while every other service has
+  `restart: always`. After a reboot Airflow comes back and SQL Server does
+  not, so the scheduler fires the DAG into a database that is not running.

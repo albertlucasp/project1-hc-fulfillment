@@ -20,4 +20,16 @@ ENV PATH="${PATH}:/opt/mssql-tools18/bin"
 # See the official docs : https://docs.astral.sh/uv/guides/integration/docker/
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 
+# Where uv builds this project's venv (UV_PROJECT_ENVIRONMENT in
+# docker-compose.yaml), backed by a named volume. The directory has to exist in
+# the image: Docker only copies ownership/permissions into a named volume that
+# is brand new and empty, and if the path is missing from the image it invents
+# the directory as root:root 0755 instead - which the container, running as
+# ${AIRFLOW_UID}:0, cannot write into ("Permission denied" when uv tries to
+# create /opt/uv-venv/CACHEDIR.TAG). Group 0 + group-write rather than a fixed
+# UID, because AIRFLOW_UID differs per machine while the group does not.
+RUN mkdir -p /opt/uv-venv && \
+    chown airflow:0 /opt/uv-venv && \
+    chmod 775 /opt/uv-venv
+
 USER airflow
