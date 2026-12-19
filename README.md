@@ -1,5 +1,7 @@
 # HR Formation Fulfillment Pipeline
 
+[![ci](https://github.com/albertlucasp/project1-hc-fulfillment/actions/workflows/ci.yml/badge.svg)](https://github.com/albertlucasp/project1-hc-fulfillment/actions/workflows/ci.yml)
+
 An end-to-end data pipeline that answers one question for an HR organisation:
 **for every org unit and every role, how does actual headcount compare to the
 target formation?**
@@ -48,14 +50,19 @@ flowchart LR
     ING -->|"raw.* in SQL Server"| DBT
     DBT -->|"marts.*"| BI["Power BI<br/>GAP + fulfillment rate in DAX"]
 
-    AF["Airflow DAG — generate · ingest · dbt deps · dbt build"]
+    AF["Airflow DAG (monthly)<br/>generate · ingest · dbt deps · dbt build"]
     AF -.->|orchestrates| GEN
     AF -.-> ING
     AF -.-> DBT
+
+    CI["GitHub Actions CI (every PR)<br/>same four commands against a<br/>throwaway SQL Server container"]
+    CI -.->|verifies| GEN
+    CI -.-> ING
+    CI -.-> DBT
 ```
 
-Each stage is runnable on its own, and the Airflow DAG shells out to the exact
-same commands rather than reimplementing any of them.
+Each stage is runnable on its own, and both the Airflow DAG and the CI job
+shell out to the exact same commands rather than reimplementing any of them.
 
 ---
 
@@ -194,6 +201,7 @@ the audit trail is an event log.
 | [`ingestion/`](ingestion/) | Contract-driven loader. One `SourceContract` per file pattern declares target table, expected columns, primary key, and whether the snapshot date comes from the filename. |
 | [`dbt/`](dbt/models/) | 4 staging views, 2 intermediate tables, 4 marts tables. Schemas land as `staging` / `intermediate` / `marts` via a `generate_schema_name` override. |
 | [`dags/`](dags/hc_fulfillment_pipeline.py) | Four `@task.bash` tasks chained linearly. `@monthly`, `catchup=False` (the dataset is fixed, so backfill is meaningless), one retry. |
+| [`.github/workflows/`](.github/workflows/ci.yml) | CI: spins up SQL Server 2022 as a service container, then runs generate -> ingest -> `dbt deps` -> `dbt build` on every pull request and push to `main`. |
 | [`Docker/Airflow/`](Docker/Airflow/Dockerfile) | Custom Airflow image: the official one has neither `uv` nor the ODBC driver `dbt-sqlserver` needs. |
 | [`docs/`](docs/) | Exploratory analysis the schema tests are based on, plus a step-by-step Airflow build log. |
 | [`bi/`](bi/) | Power BI report. |
@@ -249,6 +257,7 @@ uv sync
 docker compose up -d sqlserver     # this service only, not the Airflow stack
 uv run python -m generator.main
 uv run python -m ingestion.main
+uv run dbt deps --project-dir dbt --profiles-dir dbt    # installs dbt_utils into dbt/dbt_packages/
 uv run dbt build --project-dir dbt --profiles-dir dbt
 ```
 
@@ -324,9 +333,10 @@ Known and deliberate, rather than discovered later by a reviewer:
 - **One environment.** The `prod` and `dev` targets in `profiles.yml` are
   identical, and the `sa` account with `trust_cert: true` is fine locally and
   nowhere else.
-- **No CI.** Nothing enforces the 99 tests on change. A GitHub Actions job with
-  a SQL Server service container would be the natural next step, and would have
-  caught the undocumented ODBC prerequisite above.
+- **CI checks correctness, not data volume.** The
+  [GitHub Actions job](.github/workflows/ci.yml) runs the full pipeline and all
+  99 tests against a fresh SQL Server container on every pull request, but it
+  only ever sees the fixed synthetic dataset.
 - **No alerting.** The DAG retries once; nothing notifies anyone when it stops
   failing quietly.
 - **Row-by-row inserts** rather than bulk copy. Fine at 32k rows; would not
