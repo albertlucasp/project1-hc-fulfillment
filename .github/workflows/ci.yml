@@ -1,0 +1,102 @@
+# Runs the whole pipeline against a throwaway SQL Server on every pull
+# request and every push to main: generate -> ingest -> dbt deps -> dbt build.
+# `dbt build` runs all 10 models and all 99 data tests, so a red check here
+# means the same thing as a failed local run.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch cancels the older, now-pointless run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    env:
+      # Throwaway password for a container that exists only for this job and
+      # is never reachable from outside the runner, so it isn't a secret.
+      MSSQL_SA_PASSWORD: Ci_Passw0rd_2026
+      HC_SQLSERVER_HOST: localhost
+      HC_SQLSERVER_PORT: "1433"
+      HC_SQLSERVER_USER: sa
+      HC_SQLSERVER_DATABASE: hc_fulfillment
+      DO_NOT_TRACK: "1" # no dbt anonymous usage stats from CI
+
+    # Same image as the `sqlserver` service in docker-compose.yaml.
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_PID: Developer
+          MSSQL_SA_PASSWORD: Ci_Passw0rd_2026
+        ports:
+          - 1433:1433
+        # GitHub waits for this health check before starting the steps, so
+        # ingestion never races a server that is still booting.
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P Ci_Passw0rd_2026 -C -Q 'select 1' || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 12
+          --health-start-period 20s
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # dbt-sqlserver talks to SQL Server through ODBC Driver 18 (ingestion uses
+      # pymssql and doesn't need it). Same install as the README's host setup.
+      - name: Install ODBC Driver 18 for SQL Server
+        run: |
+          if odbcinst -q -d 2>/dev/null | grep -q "ODBC Driver 18 for SQL Server"; then
+            echo "ODBC Driver 18 already installed"
+            exit 0
+          fi
+          curl -sSL -O "https://packages.microsoft.com/config/ubuntu/$(grep VERSION_ID /etc/os-release | cut -d '"' -f 2)/packages-microsoft-prod.deb"
+          sudo dpkg -i packages-microsoft-prod.deb
+          rm packages-microsoft-prod.deb
+          sudo apt-get update
+          sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18 unixodbc
+          odbcinst -q -d
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.11"
+          enable-cache: true
+
+      # --locked fails if uv.lock is out of date with pyproject.toml.
+      # --no-dev skips Jupyter, which the pipeline doesn't use.
+      - name: Install Python dependencies
+        run: uv sync --locked --no-dev
+
+      - name: Generate synthetic source data
+        run: uv run --no-sync python -m generator.main
+
+      - name: Ingest into SQL Server
+        run: uv run --no-sync python -m ingestion.main
+
+      - name: dbt deps
+        run: uv run --no-sync dbt deps --project-dir dbt --profiles-dir dbt
+
+      - name: dbt build (models + tests)
+        run: uv run --no-sync dbt build --project-dir dbt --profiles-dir dbt
+
+      # On failure, keep dbt's logs and run results so the cause can be read
+      # from the run page without reproducing it locally.
+      - name: Upload dbt logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbt-logs
+          path: |
+            dbt/logs/
+            dbt/target/run_results.json
+          if-no-files-found: ignore
